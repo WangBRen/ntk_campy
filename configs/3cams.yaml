@@ -1,0 +1,34 @@
+# Video parameters
+videoFolder: "/home/user/Videos/checkboard_videos"
+videoFilename: "0.mp4"
+frameRate: 60
+recTimeInSec: 60
+
+# Camera parameters
+numCams: 4
+cameraSelection: [1,2,3]
+cameraNames: ["Camera2","Camera3","Camera4"]
+cameraMake: "basler"
+cameraSettings: "./configs/60fps_5k_expo_cropped.pfs"
+pixelFormatInput: "bayer_bggr8"
+pixelFormatOutput: "yuv420p"
+frameWidth: 1024
+frameHeight: 1120
+
+# Compression parameters
+gpuID: [1,1,1]                  # multiple GPUs can be indexed like this            
+gpuMake: "nvidia"                     # "nvidia", "amd", "intel"                 
+codec: "h264"                         # "h264", "h265", or user-defined video codec
+quality: 20                           # 0-55
+preset: "fast"
+ffmpegLogLevel: "warning"               # "quiet", "warning", "info"
+ffmpegPath: "/usr/local/bin/ffmpeg"       # Location of ffmpeg binary if not using Anaconda
+
+# Display parameters
+chunkLengthInSec: 10
+displayFrameRate: 10
+
+# Trigger parameters
+startArduino: False
+serialPort: "/dev/ttyACM0"                    # e.g. "COM3" Win; "/dev/ttyACM0" Linux
+digitalPins: [1,2,3]

@@ -1,0 +1,34 @@
+videoFolder: /home/user/Videos/20251122_112510_recording
+videoFilename: 0.mp4
+frameRate: 100
+recTimeInSec: 30
+numCams: 4
+cameraSelection:
+- 0
+- 1
+- 2
+- 3
+cameraNames:
+- Camera1
+- Camera2
+- Camera3
+- Camera4
+cameraMake: basler
+cameraSettings: /tmp/campy_converted_20251122_112510.pfs
+pixelFormatInput: bayer_bggr8
+pixelFormatOutput: yuv420p
+frameWidth: 1024
+frameHeight: 1120
+gpuID:
+- 1
+- 1
+- 1
+- 1
+gpuMake: nvidia
+codec: h264
+quality: 20
+preset: fast
+ffmpegLogLevel: warning
+ffmpegPath: /usr/local/bin/ffmpeg
+chunkLengthInSec: 5
+displayFrameRate: 10

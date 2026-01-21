@@ -1,0 +1,46 @@
+{
+  "version": "1.0",
+  "created": "2025-12-04T12:48:38.947380",
+  "preset_name": "test",
+  "config": {
+    "cameras": [
+      {
+        "index": 0,
+        "camera_name": "",
+        "pfs_file": "/tmp/tmp36d8itn6.pfs",
+        "frame_width": 1024,
+        "frame_height": 1108,
+        "display_fps": 10.0,
+        "recording_fps": 60.0,
+        "gpu_id": -1
+      }
+    ],
+    "recording": {
+      "video_folder": "",
+      "video_filename": "0.mp4",
+      "duration_mode": "fixed",
+      "duration_seconds": 60,
+      "codec": "h264",
+      "quality": 20,
+      "pixel_format_input": "bayer_bggr8",
+      "pixel_format_output": "yuv420p",
+      "gpu_assignments": {
+        "0": {
+          "gpu_id": 0,
+          "gpu_type": "nvidia",
+          "gpu_name": "NVIDIA GeForce RTX 3090 (24576 MB)"
+        }
+      },
+      "arduino_enabled": false,
+      "serial_port": "/dev/ttyS1",
+      "baud_rate": 9600,
+      "trigger_pin": 2
+    },
+    "arduino": {
+      "enabled": false,
+      "port": "/dev/ttyS1",
+      "baud_rate": 9600,
+      "pin": 2
+    }
+  }
+}

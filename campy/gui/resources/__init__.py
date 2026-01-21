@@ -1,0 +1,2 @@
+"""CamPy GUI Resources"""
+

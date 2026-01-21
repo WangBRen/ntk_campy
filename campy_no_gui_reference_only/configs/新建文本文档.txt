@@ -1,0 +1,126 @@
+usage: campy-acquire [-h] [--videoFolder VIDEOFOLDER]
+                     [--videoFilename VIDEOFILENAME] [--frameRate FRAMERATE]
+                     [--recTimeInSec RECTIMEINSEC] [--numCams NUMCAMS]
+                     [--cameraNames CAMERANAMES]
+                     [--cameraSelection CAMERASELECTION]
+                     [--cameraMake CAMERAMAKE]
+                     [--cameraSettings CAMERASETTINGS]
+                     [--frameHeight FRAMEHEIGHT] [--frameWidth FRAMEWIDTH]
+                     [--cameraDebug CAMERADEBUG]
+                     [--cameraTrigger CAMERATRIGGER] [--cameraOut CAMERAOUT]
+                     [--cameraExposureTimeInUs CAMERAEXPOSURETIMEINUS]
+                     [--cameraGain CAMERAGAIN] [--disableGamma DISABLEGAMMA]
+                     [--bufferMode BUFFERMODE] [--bufferSize BUFFERSIZE]
+                     [--ffmpegPath FFMPEGPATH]
+                     [--ffmpegLogLevel FFMPEGLOGLEVEL]
+                     [--pixelFormatInput PIXELFORMATINPUT]
+                     [--pixelFormatOutput PIXELFORMATOUTPUT] [--gpuID GPUID]
+                     [--gpuMake GPUMAKE] [--codec CODEC] [--quality QUALITY]
+                     [--preset PRESET] [--chunkLengthInSec CHUNKLENGTHINSEC]
+                     [--displayFrameRate DISPLAYFRAMERATE]
+                     [--displayDownsample DISPLAYDOWNSAMPLE]
+                     [--triggerController TRIGGERCONTROLLER]
+                     [--startArduino STARTARDUINO] [--serialPort SERIALPORT]
+                     [--digitalPins DIGITALPINS]
+                     config
+
+Campy CLI
+
+positional arguments:
+  config                Campy configuration .yaml file.
+
+optional arguments:
+  -h, --help            show this help message and exit
+  --videoFolder VIDEOFOLDER
+                        Folder in which to save videos. (default: None)
+  --videoFilename VIDEOFILENAME
+                        Name for video output file. (default: None)
+  --frameRate FRAMERATE
+                        Frame rate equal to trigger frequency. (default: None)
+  --recTimeInSec RECTIMEINSEC
+                        Recording time in seconds. (default: None)
+  --numCams NUMCAMS     Number of cameras. (default: None)
+  --cameraNames CAMERANAMES
+                        Names assigned to the cameras in the order of
+                        cameraSelection. (default: None)
+  --cameraSelection CAMERASELECTION
+                        Selects and orders camera indices to include in the
+                        recording. List length must be equal to numCams
+                        (default: None)
+  --cameraMake CAMERAMAKE
+                        Company that produced the camera. Currently supported:
+                        'basler', 'flir'. (default: None)
+  --cameraSettings CAMERASETTINGS
+                        Path to camera settings file. (default: None)
+  --frameHeight FRAMEHEIGHT
+                        Frame height in pixels. (default: None)
+  --frameWidth FRAMEWIDTH
+                        Frame width in pixels. (default: None)
+  --cameraDebug CAMERADEBUG
+                        Flag to turn on camera debug mode. (default: None)
+  --cameraTrigger CAMERATRIGGER
+                        String indicating trigger input to camera (e.g.
+                        'Line3'). (default: None)
+  --cameraOut CAMERAOUT
+                        Integer indicating camera output line for exposure
+                        active signal (e.g. 2). (default: None)
+  --cameraExposureTimeInUs CAMERAEXPOSURETIMEINUS
+                        Exposure time (in microseconds) for each camera frame.
+                        (default: None)
+  --cameraGain CAMERAGAIN
+                        Intensity gain applied to each camera frame. (default:
+                        None)
+  --disableGamma DISABLEGAMMA
+                        Whether to disable gamma (default: True). (default:
+                        None)
+  --bufferMode BUFFERMODE
+                        Type of buffer to use in camera (default:
+                        'OldestFirst'). (default: None)
+  --bufferSize BUFFERSIZE
+                        Size of buffer to use in camera in frames (default:
+                        100). (default: None)
+  --ffmpegPath FFMPEGPATH
+                        Location of ffmpeg binary for imageio. (default: None)
+  --ffmpegLogLevel FFMPEGLOGLEVEL
+                        Sets verbosity level for ffmpeg logging. ('quiet' (no
+                        warnings), 'warning', 'info' (real-time stats)).
+                        (default: None)
+  --pixelFormatInput PIXELFORMATINPUT
+                        Pixel format input. Use 'rgb24' for RGB or
+                        'bayer_bggr8' for 8-bit bayer pattern. (default: None)
+  --pixelFormatOutput PIXELFORMATOUTPUT
+                        Pixel format output. Use 'rgb0' for best results.
+                        (default: None)
+  --gpuID GPUID         List of integers assigning the gpu index to stream
+                        each camera. Set to -1 to stream with CPU. (default:
+                        None)
+  --gpuMake GPUMAKE     Company that produced the GPU. Currently supported:
+                        'nvidia', 'amd', 'intel' (QuickSync). (default: None)
+  --codec CODEC         Video codec for compression Currently supported:
+                        'h264', 'h265' (hevc). (default: None)
+  --quality QUALITY     Compression quality. Lower number is less compression
+                        and larger files. '23' is visually lossless. (default:
+                        None)
+  --preset PRESET       Compression preset (e.g. 'slow', 'fast', 'veryfast').
+                        Incorrect settings may break the pipe. Test with
+                        ffmpegLogLevel 'warning' or 'info'. (default: None)
+  --chunkLengthInSec CHUNKLENGTHINSEC
+                        Length of video chunks in seconds for reporting
+                        recording progress. (default: None)
+  --displayFrameRate DISPLAYFRAMERATE
+                        Display frame rate in Hz. Max ~30. (default: None)
+  --displayDownsample DISPLAYDOWNSAMPLE
+                        Downsampling factor for displaying images. (default:
+                        None)
+  --triggerController TRIGGERCONTROLLER
+                        Microntroller make for camera triggering. Currently
+                        supported: 'arduino'. (default: None)
+  --startArduino STARTARDUINO
+                        If True, start Arduino after initializing cameras.
+                        (default: None)
+  --serialPort SERIALPORT
+                        Serial port for communicating with Arduino. (default:
+                        None)
+  --digitalPins DIGITALPINS
+                        Digital pins on microcontroller board for sending TTL
+                        camera triggers. (default: None)
