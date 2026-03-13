@@ -3,12 +3,13 @@ Video Writer Controller
 QThread-based wrapper around campy.writer for GUI integration
 """
 
-from PyQt6.QtCore import QThread, pyqtSignal, QMutex, QMutexLocker
+from PyQt6.QtCore import QThread, pyqtSignal
 from imageio_ffmpeg import write_frames
 import numpy as np
 import os
 import time
 import logging
+import threading
 from collections import deque
 
 
@@ -25,33 +26,61 @@ class VideoWriter(QThread):
         self.camera_index = camera_index
         self.cam_params = cam_params
         self.target_frame_count = target_frame_count  # Maximum frames to record (for fixed duration)
-        
+
         # Thread control
         self.running = False
-        self.mutex = QMutex()
-        
-        # Frame queue
-        self.frame_queue = deque(maxlen=1000)  # Buffer up to 1000 frames
-        
+        self._lock = threading.Lock()
+
+        # Frame queue - 100 frames (~1.67s @ 60fps)
+        # Balance between memory usage and avoiding drops
+        self.frame_queue = deque()
+        self.queue_max_size = 100
+
         # Writer state
         self.writer = None
         self.frame_count = 0
-        
+        self.dropped_frames = 0  # Track dropped frames
+
+        # Expected frame size for validation
+        self.expected_width = self.cam_params['frameWidth']
+        self.expected_height = self.cam_params['frameHeight']
+        self.expected_bytes_per_pixel = self._bytes_per_pixel_for_pix_fmt(
+            self.cam_params.get('pixelFormatInput', 'bayer_bggr8')
+        )
+        self.expected_frame_size = self.expected_width * self.expected_height * self.expected_bytes_per_pixel
+
         # Metadata (match reference code format)
         self.frame_numbers = []  # [1, 2, 3, ...]
         self.frame_times = []    # [timestamp1, timestamp2, ...]
-        
+
     def add_frame(self, frame: np.ndarray, timestamp: float):
-        """Add frame to write queue"""
-        with QMutexLocker(self.mutex):
+        """Add frame to write queue (frame should already be copied by caller)"""
+        # CRITICAL: Validate frame size BEFORE adding to queue
+        if frame.nbytes != self.expected_frame_size:
+            logging.error(
+                f"Camera {self.camera_index}: REJECTING corrupt frame! "
+                f"Expected {self.expected_frame_size} bytes "
+                f"({self.expected_width}x{self.expected_height}x{self.expected_bytes_per_pixel}), "
+                f"got {frame.nbytes} bytes"
+            )
+            return
+
+        with self._lock:
             if self.running:
+                # Check if queue is full - drop oldest to keep newest frames
+                if len(self.frame_queue) >= self.queue_max_size:
+                    self.dropped_frames += 1
+                    self.frame_queue.popleft()
+                    if self.dropped_frames % 10 == 1:  # Log every 10th drop
+                        logging.warning(f"Camera {self.camera_index}: Queue full, dropped {self.dropped_frames} frames")
+                # Frame is already copied in camera_controller before Release()
                 self.frame_queue.append((frame, timestamp))
-    
+
     def flush_queue(self):
         """Clear all frames from the queue"""
-        with QMutexLocker(self.mutex):
+        with self._lock:
             self.frame_queue.clear()
-            logging.info(f"Flushed frame queue for camera {self.camera_index}")
+        logging.info(f"Flushed frame queue for camera {self.camera_index}")
     
     def start_recording(self):
         """Initialize writer and start thread"""
@@ -135,59 +164,96 @@ class VideoWriter(QThread):
     
     def stop_recording(self):
         """Stop recording and close writer"""
-        with QMutexLocker(self.mutex):
+        with self._lock:
             self.running = False
-        
+
         # Wait for thread to finish
         self.wait(5000)  # 5 second timeout
     
     def run(self):
         """Thread run method - write frames continuously"""
+        # Log initial configuration
+        logging.info(f"Camera {self.camera_index} VideoWriter thread started")
+        logging.info(f"  Expected frame size: {self.cam_params['frameWidth']}x{self.cam_params['frameHeight']}")
+        logging.info(f"  Pixel format: {self.cam_params.get('pixelFormatInput', 'unknown')}")
+        logging.info(f"  Expected bytes per frame: {self.expected_frame_size}")
+        logging.info(f"  Queue size limit: {self.queue_max_size} frames")
+
         while True:
             # Check if we should stop
-            with QMutexLocker(self.mutex):
-                if not self.running and len(self.frame_queue) == 0:
-                    break
-            
+            with self._lock:
+                should_stop = not self.running and len(self.frame_queue) == 0
+
+            if should_stop:
+                break
+
             # Write frames from queue
             try:
-                if len(self.frame_queue) > 0:
-                    with QMutexLocker(self.mutex):
+                frame = None
+                timestamp = None
+                with self._lock:
+                    if len(self.frame_queue) > 0:
                         frame, timestamp = self.frame_queue.popleft()
-                    
-                    # Send frame to writer
-                    self.writer.send(frame)
-                    
-                    # Track metadata (match reference code format)
-                    self.frame_count += 1
-                    self.frame_numbers.append(self.frame_count)  # Frame numbers start at 1
-                    self.frame_times.append(timestamp)
-                    
-                    # Check if target frame count reached
-                    if self.target_frame_count is not None and self.frame_count >= self.target_frame_count:
-                        logging.info(f"Camera {self.camera_index} reached target frame count {self.target_frame_count}, stopping writer")
-                        with QMutexLocker(self.mutex):
-                            self.running = False
-                    
-                    # Emit progress
-                    if self.frame_count % 30 == 0:  # Every 30 frames
-                        self.frames_written.emit(self.frame_count)
-                else:
+
+                if frame is None:
                     # Queue empty, yield thread briefly to avoid busy-waiting
                     self.msleep(1)  # 1ms sleep to reduce CPU usage when queue is empty
-                    
+                    continue
+
+                # --- NEW LOGIC ---
+                # If a target is set and we've already reached it, discard this frame.
+                # This prevents writing frame 601 when the target is 600.
+                if self.target_frame_count is not None and self.frame_count >= self.target_frame_count:
+                    continue
+                # --- END NEW LOGIC ---
+
+                # Frames are already validated in add_frame()
+                # Just ensure C-contiguous for FFmpeg
+                if hasattr(frame, 'flags') and not frame.flags['C_CONTIGUOUS']:
+                    if self.frame_count == 0:
+                        logging.warning(f"Camera {self.camera_index}: Frame not C-contiguous, converting...")
+                    frame = np.ascontiguousarray(frame)
+
+                # Send frame to writer
+                if self.writer:
+                    self.writer.send(frame)
+                else:
+                    logging.error(f"Camera {self.camera_index}: Writer not initialized, dropping frame")
+                    continue
+
+                # Track metadata (match reference code format)
+                self.frame_count += 1
+                self.frame_numbers.append(self.frame_count)  # Frame numbers start at 1
+                self.frame_times.append(timestamp)
+
+                # Check if target frame count reached
+                if self.target_frame_count is not None and self.frame_count >= self.target_frame_count:
+                    logging.info(f"Camera {self.camera_index} reached target frame count {self.target_frame_count}, stopping writer")
+                    with self._lock:
+                        self.running = False
+
+                # Emit progress and log periodically
+                if self.frame_count % 30 == 0:  # Every 30 frames
+                    self.frames_written.emit(self.frame_count)
+                    if self.frame_count % 300 == 0:  # Every 300 frames, log status
+                        logging.info(f"Camera {self.camera_index}: {self.frame_count} frames written, queue size: {len(self.frame_queue)}")
+
             except Exception as e:
-                logging.error(f"Error writing frame: {e}")
+                logging.error(f"Camera {self.camera_index} Error writing frame {self.frame_count}: {e}")
+                import traceback
+                logging.error(traceback.format_exc())
         
         # Close writer
         try:
             logging.info(f"Closing writer for camera {self.camera_index}, wrote {self.frame_count} frames")
+            if self.dropped_frames > 0:
+                logging.warning(f"Camera {self.camera_index}: Dropped {self.dropped_frames} frames due to queue full")
             if self.writer:
                 self.writer.close()
-            
+
             # Save metadata
             self._save_metadata()
-            
+
             self.writer_closed.emit()
             
         except Exception as e:
@@ -313,6 +379,22 @@ class VideoWriter(QThread):
             return "nv12"
         
         return pix_fmt_out
+
+    def _bytes_per_pixel_for_pix_fmt(self, pix_fmt_in: str) -> int:
+        """Return bytes per pixel for common raw input formats"""
+        pix_fmt = (pix_fmt_in or "").lower()
+        if pix_fmt in ["rgb24", "bgr24"]:
+            return 3
+        if pix_fmt in ["rgb0", "bgr0", "rgba", "bgra"]:
+            return 4
+        if pix_fmt in ["gray16", "gray16le", "gray16be"]:
+            return 2
+        if pix_fmt in ["yuyv422", "uyvy422"]:
+            return 2
+        if "bayer" in pix_fmt and "16" in pix_fmt:
+            return 2
+        # Default to 1 byte per pixel (bayer_*8, gray, etc.)
+        return 1
     
     def _save_metadata(self):
         """Save frame timing metadata (match reference code format)"""

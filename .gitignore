@@ -136,3 +136,9 @@ dmypy.json
 
 # Cython debug symbols
 cython_debug/
+
+# DANNCE model weights
+configs/fullmodel_weights/
+*.hdf5
+*.h5
+*.mat

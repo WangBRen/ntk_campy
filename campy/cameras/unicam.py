@@ -121,20 +121,22 @@ def CountFPS(grabdata, frameNumber, timeStamp):
             .format(grabdata["cameraName"], frameNumber, fpsCount, round(timeElapsed)))
 
 
-def GrabFrames(cam_params, writeQueue, dispQueue, stopReadQueue, stopWriteQueue):
+def GrabFrames(cam_params, writeQueue, dispQueue, stopReadQueue, stopWriteQueue, barrier, all_cameras_ready_event):
     # Open the camera object
     cam, camera, cam_params = OpenCamera(cam_params, stopWriteQueue)
-
-    # #commented by LJJ 20221005
-    # # Use Basler's default display window on Windows. Not supported on Linux
-    # if sys.platform=='win32' and cam_params["cameraMake"] == 'basler':
-    #     dispQueue = cam.OpenPylonImageWindow(cam_params)
 
     # Create dictionary for appending frame number and timestamp information
     grabdata = GrabData(cam_params)
 
     # Start grabbing frames from the camera
     grabbing = StartGrabbing(camera, cam_params, cam)
+
+    # Wait for all processes to be ready before grabbing frames
+    # The last process to arrive (id 0) will set the event
+    proc_id = barrier.wait()
+    if proc_id == 0:
+        print("Last camera ready. Signaling main process to start trigger.")
+        all_cameras_ready_event.set()
 
     frameNumber = 0
     while(not stopReadQueue):

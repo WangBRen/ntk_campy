@@ -14,10 +14,13 @@ from campy.gui.widgets.camera_list_widget import CameraListWidget
 from campy.gui.widgets.camera_settings_panel import CameraSettingsPanel
 from campy.gui.widgets.camera_grid_widget import CameraGridWidget
 from campy.gui.widgets.recording_panel import RecordingPanel
+from campy.gui.widgets.dannce_panel import DanncePanel
+from campy.gui.widgets.dannce_results_widget import DannceResultsWidget
 from campy.gui.controllers.camera_manager import CameraManager
 from campy.gui.controllers.recording_controller import RecordingController
 from campy.gui.controllers.arduino_controller import ArduinoController
 from campy.gui.controllers.config_manager import ConfigManager
+from campy.gui.controllers.dannce_controller import DannceController
 from campy.gui.dialogs import ValidationDialog, ErrorDialog, AboutDialog  # Phase 8, 9
 import logging
 
@@ -90,7 +93,18 @@ class CampyMainWindow(QMainWindow):
         self.recording_controller.frame_for_display.connect(self._on_recording_display_frame)
         self.recording_controller.sync_validation_completed.connect(self._on_sync_validation_completed)
         self.recording_controller.error_occurred.connect(self._on_camera_error)
-        
+
+        # Initialize DANNCE controller
+        self.dannce_controller = DannceController()
+        self.dannce_controller.inference_started.connect(self._on_dannce_started)
+        self.dannce_controller.inference_progress.connect(self._on_dannce_progress)
+        self.dannce_controller.inference_completed.connect(self._on_dannce_completed)
+        self.dannce_controller.inference_cancelled.connect(self._on_dannce_cancelled)
+        self.dannce_controller.inference_error.connect(self._on_camera_error)
+
+        # DANNCE results widget (created on demand)
+        self.dannce_results_widget = None
+
         # Track currently selected camera
         self.selected_camera_index = -1
         
@@ -203,16 +217,21 @@ class CampyMainWindow(QMainWindow):
         return center
     
     def _create_right_sidebar(self) -> QWidget:
-        """Create right sidebar with recording settings"""
+        """Create right sidebar with recording settings and DANNCE panel"""
         sidebar = QWidget()
         layout = QVBoxLayout(sidebar)
         layout.setContentsMargins(5, 5, 5, 5)
         layout.setSpacing(5)
-        
+
         # Create recording panel
         self.recording_panel = RecordingPanel()
         layout.addWidget(self.recording_panel)
-        
+
+        # Create DANNCE inference panel
+        self.dannce_panel = DanncePanel()
+        self.dannce_panel.set_enabled_state(False)
+        layout.addWidget(self.dannce_panel)
+
         return sidebar
     
     def _create_menu_bar(self):
@@ -252,6 +271,14 @@ class CampyMainWindow(QMainWindow):
         toggle_right_action.triggered.connect(self.toggle_right_sidebar)
         view_menu.addAction(toggle_right_action)
         
+        # Tools menu
+        tools_menu = menubar.addMenu("&Tools")
+
+        preview_dannce_action = QAction("Preview DANNCE &Results...", self)
+        preview_dannce_action.setShortcut(QKeySequence("Ctrl+D"))
+        preview_dannce_action.triggered.connect(self._on_preview_dannce_results)
+        tools_menu.addAction(preview_dannce_action)
+
         # Help menu
         help_menu = menubar.addMenu("&Help")
         
@@ -333,6 +360,13 @@ class CampyMainWindow(QMainWindow):
         
         # Camera view right-click (for fullscreen menu)
         self.camera_grid_widget.camera_view_clicked.connect(self._on_camera_view_right_clicked)
+
+        # DANNCE panel signals
+        self.dannce_panel.run_com_requested.connect(self._on_run_com_clicked)
+        self.dannce_panel.run_dannce_requested.connect(self._on_run_dannce_clicked)
+        self.dannce_panel.run_both_requested.connect(self._on_run_both_clicked)
+        self.dannce_panel.cancel_inference_requested.connect(self._on_cancel_inference_clicked)
+        self.dannce_panel.preview_results_requested.connect(self._on_preview_dannce_results)
     
     def toggle_left_sidebar(self):
         """Toggle left sidebar collapse/expand"""
@@ -642,34 +676,9 @@ class CampyMainWindow(QMainWindow):
         """Handle start recording button click"""
         # Get recording settings from panel
         settings = self.recording_panel.get_settings()
-        
-        # Connect to Arduino if enabled and not connected
-        if settings.get('arduino_enabled', False):
-            if not self.arduino_controller.is_connected:
-                port = settings.get('serial_port', '')
-                baud_rate = settings.get('baud_rate', 9600)
-                
-                if port:
-                    logging.info(f"Connecting to Arduino on {port}")
-                    success = self.arduino_controller.connect(port, baud_rate)
-                    if not success:
-                        QMessageBox.warning(self, "Arduino Connection Failed", 
-                                          f"Failed to connect to Arduino on {port}.\n"
-                                          "Recording will proceed without hardware trigger.")
-                        settings['arduino_enabled'] = False
-                else:
-                    QMessageBox.warning(self, "No Arduino Port Selected", 
-                                      "Please select an Arduino port or disable Arduino trigger.")
-                    return
-        
-        # Get trigger frequency from connected cameras
-        if self.camera_manager.connected_cameras:
-            first_cam = list(self.camera_manager.connected_cameras.values())[0]
-            trigger_freq = first_cam.get('frameRate', 60)
-            settings['trigger_frequency'] = trigger_freq
-        
-        # Start recording
-        self.recording_controller.start_recording(settings)
+
+        # Start recording, passing the entire panel for last-minute value checks
+        self.recording_controller.start_recording(settings, self.recording_panel)
     
     def _on_stop_recording_clicked(self):
         """Handle stop recording button click"""
@@ -702,6 +711,13 @@ class CampyMainWindow(QMainWindow):
         
         # Update status bar
         self.statusBar().showMessage("Recording stopped, streaming restored")
+
+        # Enable DANNCE inference for the last recording
+        if hasattr(self.recording_controller, 'recording_settings'):
+            video_folder = self.recording_controller.recording_settings.get('video_folder', '')
+            if video_folder:
+                self.dannce_panel.set_video_folder(video_folder)
+                self.dannce_panel.set_enabled_state(True)
     
     def _on_recording_progress(self, camera_index: int, frame_count: int):
         """Handle recording progress update (frame-based)"""
@@ -1055,3 +1071,88 @@ class CampyMainWindow(QMainWindow):
         msg_box.exec()
         
         logging.info(f"Sync validation completed: {n_cameras} cameras, {min_frames} frames analyzed")
+
+    # ---- DANNCE Inference Handlers ----
+
+    def _on_run_com_clicked(self):
+        """Handle Run COM Predict button"""
+        settings = self.dannce_panel.get_settings()
+        self.dannce_controller.start_com_predict(settings)
+
+    def _on_run_dannce_clicked(self):
+        """Handle Run DANNCE Predict button"""
+        settings = self.dannce_panel.get_settings()
+        self.dannce_controller.start_dannce_predict(settings)
+
+    def _on_run_both_clicked(self):
+        """Handle Run Both button"""
+        settings = self.dannce_panel.get_settings()
+        self.dannce_controller.start_both(settings)
+
+    def _on_cancel_inference_clicked(self):
+        """Handle DANNCE cancel button"""
+        self.dannce_controller.cancel_inference()
+
+    def _on_dannce_started(self):
+        """Handle DANNCE inference started"""
+        self.dannce_panel.set_inference_state(True)
+        self.statusBar().showMessage("DANNCE inference running...")
+
+    def _on_dannce_progress(self, current: int, total: int, message: str):
+        """Handle DANNCE inference progress"""
+        self.dannce_panel.update_progress(current, total, message)
+        self.statusBar().showMessage(f"DANNCE: {message} ({current}/{total})")
+
+    def _on_dannce_completed(self, results: dict):
+        """Handle DANNCE inference completed"""
+        self.dannce_panel.set_inference_state(False)
+        self.dannce_panel.update_progress(100, 100, "Complete")
+        self.statusBar().showMessage("DANNCE inference complete")
+
+        # Show results visualization
+        self._show_dannce_results(results)
+
+    def _on_dannce_cancelled(self):
+        """Handle DANNCE inference cancelled"""
+        self.dannce_panel.set_inference_state(False)
+        self.statusBar().showMessage("DANNCE inference cancelled")
+
+    def _show_dannce_results(self, results: dict):
+        """Show DANNCE results visualization in center area"""
+        # Add video_folder from recording settings if not in results
+        if 'video_folder' not in results and hasattr(self.recording_controller, 'recording_settings'):
+            results['video_folder'] = self.recording_controller.recording_settings.get('video_folder', '')
+
+        if self.dannce_results_widget is None:
+            self.dannce_results_widget = DannceResultsWidget()
+            self.dannce_results_widget.closed.connect(self._close_dannce_results)
+
+        self.dannce_results_widget.load_results(results)
+
+        # Hide camera grid, show results in center area
+        self.camera_grid_widget.hide()
+        center_layout = self.center_widget.layout()
+        center_layout.addWidget(self.dannce_results_widget)
+        self.dannce_results_widget.show()
+
+    def _close_dannce_results(self):
+        """Close DANNCE results and restore camera grid"""
+        if self.dannce_results_widget:
+            self.dannce_results_widget.hide()
+            self.center_widget.layout().removeWidget(self.dannce_results_widget)
+        self.camera_grid_widget.show()
+        self.statusBar().showMessage("Ready")
+
+    def _on_preview_dannce_results(self):
+        """Open standalone DANNCE results preview via file dialog"""
+        if self.dannce_results_widget is None:
+            self.dannce_results_widget = DannceResultsWidget()
+            self.dannce_results_widget.closed.connect(self._close_dannce_results)
+
+        loaded = self.dannce_results_widget.load_from_file()
+        if loaded:
+            self.camera_grid_widget.hide()
+            center_layout = self.center_widget.layout()
+            center_layout.addWidget(self.dannce_results_widget)
+            self.dannce_results_widget.show()
+            self.statusBar().showMessage("Previewing DANNCE results")

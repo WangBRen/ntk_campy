@@ -75,7 +75,7 @@ def StartGrabbing(camera):
 
 def GrabFrame(camera, frameNumber):
 
-	return camera.RetrieveResult(0, pylon.TimeoutHandling_ThrowException)
+	return camera.RetrieveResult(5000, pylon.TimeoutHandling_ThrowException)
 
 
 def GetImageArray(grabResult):
@@ -127,8 +127,24 @@ def CloseSystem(system, device_list):
 
 
 # Basler-Specific Functions
+def ClearBuffer(camera):
+    """Clears the camera's internal image buffer."""
+    removed_buffers = 0
+    while True:
+        try:
+            # Use a very short timeout to try and grab a frame. If it succeeds, the buffer is not empty.
+            grabResult = camera.RetrieveResult(0, pylon.TimeoutHandling_ThrowException)
+            grabResult.Release()
+            removed_buffers += 1
+        except geni.TimeoutException:
+            # A timeout exception means the buffer is empty.
+            break
+    if removed_buffers > 0:
+        # Using f-string for cleaner output, assuming Python 3.6+ which is reasonable for this project
+        print("{} cleared {} stale images from buffer.".format(camera.GetDeviceInfo().GetFriendlyName(), removed_buffers))
+
 def OpenPylonImageWindow(cam_params):
-	imageWindow = pylon.PylonImageWindow()
-	imageWindow.Create(cam_params["n_cam"])
-	imageWindow.Show()
-	return imageWindow
+    imageWindow = pylon.PylonImageWindow()
+    imageWindow.Create(cam_params["n_cam"])
+    imageWindow.Show()
+    return imageWindow

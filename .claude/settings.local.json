@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(find /c/code/campy/configs -type f -name *dannce* -o -name *com*)",
+      "Bash(find /c/code/campy -type f -name *dannce* -o -name *inference*)"
+    ]
+  }
+}

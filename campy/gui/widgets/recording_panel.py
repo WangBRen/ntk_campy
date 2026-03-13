@@ -102,6 +102,21 @@ class RecordingPanel(QWidget):
         self.recording_fps_spin.setSuffix(" fps")
         self.recording_fps_spin.setKeyboardTracking(True)  # Enable numpad input
         layout.addRow("Recording FPS:", self.recording_fps_spin)
+
+        # Preview during recording
+        self.preview_during_recording_check = QCheckBox("Enable preview during recording")
+        self.preview_during_recording_check.setChecked(False)
+        layout.addRow(self.preview_during_recording_check)
+
+        self.preview_fps_spin = QSpinBox()
+        self.preview_fps_spin.setRange(1, 30)
+        self.preview_fps_spin.setValue(2)
+        self.preview_fps_spin.setSuffix(" fps")
+        self.preview_fps_spin.setKeyboardTracking(True)
+        self.preview_fps_spin.setEnabled(False)
+        layout.addRow("Recording Preview FPS:", self.preview_fps_spin)
+
+        self.preview_during_recording_check.toggled.connect(self.preview_fps_spin.setEnabled)
         
         # Recording duration mode
         self.duration_fixed_radio = QRadioButton("Fixed Duration:")
@@ -455,6 +470,7 @@ class RecordingPanel(QWidget):
         return {
             'video_folder': self.output_dir_edit.text(),
             'video_filename': self.filename_edit.text(),
+            'trigger_frequency': self.recording_fps_spin.value(),  # <-- 添加这一行
             'duration_mode': 'fixed' if self.duration_fixed_radio.isChecked() else 'manual',
             'duration_seconds': self.duration_spin.value(),
             'codec': self.codec_combo.currentText(),
@@ -462,9 +478,10 @@ class RecordingPanel(QWidget):
             'pixel_format_input': self.pix_fmt_in_combo.currentText(),
             'pixel_format_output': self.pix_fmt_out_combo.currentText(),
             'gpu_assignments': self.get_gpu_assignments(),  # Phase 7: Include GPU assignments
+            'display_during_recording': self.preview_during_recording_check.isChecked(),
+            'recording_preview_fps': self.preview_fps_spin.value(),
             'arduino_enabled': self.arduino_enable_check.isChecked(),
             'serial_port': serial_port,
             'baud_rate': int(self.baud_combo.currentText()) if self.baud_combo.currentText() else 9600,
             'trigger_pin': self.trigger_pin_spin.value()
         }
-

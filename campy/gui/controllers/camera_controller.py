@@ -3,11 +3,12 @@ Camera Controller
 Per-camera control with QThread for frame grabbing
 """
 
-from PyQt6.QtCore import QThread, pyqtSignal, QMutex, QMutexLocker
+from PyQt6.QtCore import QThread, pyqtSignal
 from PyQt6.QtGui import QImage
 import numpy as np
 import time
 import logging
+import threading
 from typing import Tuple
 
 
@@ -18,27 +19,33 @@ class CameraController(QThread):
     frame_ready = pyqtSignal(int, QImage, float)  # camera_index, image, fps
     error_occurred = pyqtSignal(str)
     
-    def __init__(self, camera_index: int, camera_instance, cam_params: dict, software_trigger: bool = False, video_writer=None):
+    def __init__(self, camera_index: int, camera_instance, cam_params: dict, software_trigger: bool = False, video_writer=None, barrier=None, all_cameras_ready_event=None):
         super().__init__()
         self.camera_index = camera_index
         self.camera = camera_instance
         self.cam_params = cam_params
-        self.software_trigger = software_trigger  # True = software trigger, False = hardware trigger
-        self.video_writer = video_writer  # Direct reference to VideoWriter (for recording mode)
+        self.software_trigger = software_trigger
+        self.video_writer = video_writer
+        self.barrier = barrier
+        self.all_cameras_ready_event = all_cameras_ready_event
         
         # Thread control
         self.running = False
-        self.mutex = QMutex()
+        self._lock = threading.Lock()
         
         # Recording mode flag (True = recording, False = streaming)
         self.is_recording = False
         
         # FPS calculation
-        self.frame_count = 0
+        self.frame_count = 0  # Backward compat: used for per-second FPS counting only
+        self.total_frames = 0
         self.start_time = None
         self.last_fps_time = None
         self.fps = 0.0
         self.display_frame_counter = 0  # For throttling display during recording
+        self.first_frame_logged = False
+        self.pixel_info_logged = False
+        self.display_interval = None  # Computed once during recording
     
     def start_streaming(self):
         """Start streaming in software trigger mode"""
@@ -70,7 +77,7 @@ class CameraController(QThread):
     
     def stop_streaming(self):
         """Stop streaming"""
-        with QMutexLocker(self.mutex):
+        with self._lock:
             self.running = False
         
         # Wait for thread to finish
@@ -89,14 +96,41 @@ class CameraController(QThread):
         import pypylon.pylon as pylon
         
         self.frame_count = 0
+        self.total_frames = 0
         self.start_time = time.time()
         self.last_fps_time = self.start_time
+        self.first_frame_logged = False
+        self.pixel_info_logged = False
         
         logging.info(f"Camera {self.camera_index} thread started, software_trigger={self.software_trigger}, is_recording={self.is_recording}")
-        
+
+        # Synchronization point for recording mode
+        if self.is_recording and self.barrier:
+            try:
+                logging.info(f"Camera {self.camera_index} waiting at barrier.")
+                # Wait for all camera threads to be ready
+                thread_id = self.barrier.wait(timeout=10)
+                logging.info(f"Camera {self.camera_index} passed barrier.")
+
+                # The first thread to pass the barrier (thread_id == 0) signals the main thread
+                if thread_id == 0:
+                    logging.info("All cameras are ready. Thread 0 is setting the event.")
+                    self.all_cameras_ready_event.set()
+
+            except threading.BrokenBarrierError:
+                error_msg = f"Camera {self.camera_index} failed: barrier broke. Not all cameras started correctly."
+                logging.error(error_msg)
+                self.error_occurred.emit(error_msg)
+                return # Stop thread execution
+            except Exception as e:
+                error_msg = f"Camera {self.camera_index} encountered an error during barrier sync: {e}"
+                logging.error(error_msg)
+                self.error_occurred.emit(error_msg)
+                return
+
         while True:
             # Check if we should stop
-            with QMutexLocker(self.mutex):
+            with self._lock:
                 if not self.running:
                     break
             
@@ -115,14 +149,28 @@ class CameraController(QThread):
                 )
                 
                 if grab_result.GrabSucceeded():
-                    # Log first frame
-                    if self.frame_count == 0:
+                    # Log first frame with detailed info
+                    if not self.first_frame_logged:
                         logging.info(f"Camera {self.camera_index} grabbed first frame successfully")
-                    
+                        logging.info(f"  Frame size: {grab_result.Width}x{grab_result.Height}")
+                        logging.info(f"  Pixel type: {grab_result.PixelType}")
+                        logging.info(f"  Array shape: {grab_result.Array.shape}")
+                        logging.info(f"  Array dtype: {grab_result.Array.dtype}")
+                        logging.info(f"  Array size (bytes): {grab_result.Array.nbytes}")
+                        self.first_frame_logged = True
+
                     # Recording mode: write directly to video_writer
                     if self.is_recording and self.video_writer:
-                        # Get raw array and hardware timestamp
-                        img_array = grab_result.Array
+                        # CRITICAL: Force immediate deep copy of frame data
+                        # grab_result.Array is a view into driver's buffer
+                        # Use np.array() with copy=True to force immediate copy
+                        import numpy as np
+                        img_array = np.array(grab_result.Array, copy=True, order='C')
+
+                        # DIAGNOSTIC: Log frame info periodically
+                        if self.total_frames % 1000 == 0 and self.total_frames > 0:
+                            logging.info(f"Camera {self.camera_index} frame {self.total_frames}: shape={img_array.shape}, bytes={img_array.nbytes}")
+
                         # CRITICAL: Use hardware timestamp from camera (not system time)
                         # TimeStamp is in nanoseconds, convert to seconds for consistency
                         hardware_timestamp = grab_result.TimeStamp * 1e-9
@@ -130,23 +178,44 @@ class CameraController(QThread):
                         
                         # For display: convert every Nth frame
                         # Throttle display updates
+                        if not self.cam_params.get('displayDuringRecording', True):
+                            continue
                         if not hasattr(self, 'display_frame_counter'):
                             self.display_frame_counter = 0
                         self.display_frame_counter += 1
                         
-                        # Display every 6th frame (60fps -> 10fps display)
-                        if self.display_frame_counter % 6 == 0:
+                        # Compute display interval once (target display fps from settings)
+                        if self.display_interval is None:
+                            recording_fps = float(self.cam_params.get('frameRate', 60.0))
+                            if self.is_recording:
+                                display_fps = float(self.cam_params.get('recordingPreviewFps', 2))
+                            else:
+                                display_fps = float(self.cam_params.get('displayFrameRate', 10.0))
+
+                            if display_fps <= 0:
+                                self.display_interval = None
+                            else:
+                                self.display_interval = max(1, int(round(recording_fps / display_fps)))
+
+                            logging.info(
+                                f"Camera {self.camera_index} display interval set to {self.display_interval} "
+                                f"(recording_fps={recording_fps}, display_fps={display_fps})"
+                            )
+
+                        # Display every Nth frame to keep UI responsive
+                        if self.display_interval and self.display_frame_counter % self.display_interval == 0:
                             qimage = self._convert_to_qimage(grab_result)
                             self.frame_ready.emit(self.camera_index, qimage, self.fps)
                     else:
                         # Streaming mode: emit every frame
                         qimage = self._convert_to_qimage(grab_result)
-                        if self.frame_count == 0:
+                        if not self.first_frame_logged:
                             logging.info(f"Camera {self.camera_index} emitting first frame to GUI")
                         self.frame_ready.emit(self.camera_index, qimage, self.fps)
                     
                     # Update FPS
                     self.frame_count += 1
+                    self.total_frames += 1
                     current_time = time.time()
                     time_diff = current_time - self.last_fps_time
                     
@@ -179,8 +248,9 @@ class CameraController(QThread):
             )
             
             # Log pixel format for first frame
-            if self.frame_count == 0:
+            if not self.pixel_info_logged:
                 logging.info(f"Camera {self.camera_index} pixel type: {pixel_type}, is_bayer={is_bayer}, is_recording={self.is_recording}")
+                self.pixel_info_logged = True
             
             if is_bayer:
                 # For recording: keep Bayer as raw grayscale for efficiency
@@ -197,6 +267,7 @@ class CameraController(QThread):
                         width,
                         QImage.Format.Format_Grayscale8
                     )
+                    qimage = qimage.copy()  # Ensure data survives after Release()
                 else:
                     # Convert Bayer to RGB for streaming display
                     qimage = self._convert_bayer_to_qimage(grab_result)

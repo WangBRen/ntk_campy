@@ -15,11 +15,22 @@ def ImportTrigger(params):
 
 
 def StartTriggers(systems, params):
-	if params["startArduino"]:
-		if params["triggerController"] != "None":
-			trigger = ImportTrigger(params)
-			systems = trigger.StartTriggers(systems, params)
+	if params["cameraTrigger"] == "Arduino":
+		# Import arduino module and find serial port
+		from campy.trigger import arduino
+		port = arduino.FindArduino()
+		# Open serial port and return serial object
+		systems["trigger"] = arduino.OpenSerial(port)
+		print("Opened Arduino trigger on port {}.".format(port))
 	return systems
+
+
+def SendStartCommand(systems):
+	"""Sends the start signal to the trigger system."""
+	if "trigger" in systems:
+		from campy.trigger import arduino
+		arduino.WriteSerial(systems["trigger"], "S")
+		print("Sent start command to Arduino.")
 
 
 def StopTriggers(systems, params):

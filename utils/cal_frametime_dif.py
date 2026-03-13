@@ -80,6 +80,38 @@ Examples:
     return args
 
 
+def _infer_time_unit_scale(reference_timestamps: np.ndarray) -> float:
+    """
+    Infer the base unit of timestamps and return a scale to seconds.
+    Returns the multiplier to convert to seconds.
+    """
+    if reference_timestamps.size < 2:
+        return 1.0
+    median_delta = float(np.median(np.diff(reference_timestamps)))
+    # Heuristic: assume microseconds if deltas are large
+    if median_delta > 1000:
+        return 1e-6  # microseconds -> seconds
+    if median_delta > 1:
+        return 1e-3  # milliseconds -> seconds
+    return 1.0  # seconds
+
+
+def _align_diffs_by_nearest(reference_ts: np.ndarray, target_ts: np.ndarray) -> np.ndarray:
+    """
+    For each reference timestamp, find nearest timestamp in target and return diffs.
+    Assumes timestamps are sorted ascending.
+    """
+    if reference_ts.size == 0 or target_ts.size == 0:
+        return np.array([])
+    idxs = np.searchsorted(target_ts, reference_ts)
+    idxs = np.clip(idxs, 1, len(target_ts) - 1)
+    left = target_ts[idxs - 1]
+    right = target_ts[idxs]
+    choose_left = np.abs(reference_ts - left) <= np.abs(right - reference_ts)
+    nearest = np.where(choose_left, left, right)
+    return nearest - reference_ts
+
+
 def calculate_sync_statistics(base_dir: str, reference: str = None, time_unit: str = 'ms') -> dict:
     """
     Calculate synchronization statistics for multiple cameras.
@@ -152,27 +184,37 @@ def calculate_sync_statistics(base_dir: str, reference: str = None, time_unit: s
                     'error': f"Unexpected array shape for {cam}: {arr.shape}"
                 }
         
-        # --- Align by the minimum frame count ---
-        min_frames = min(len(t) for t in frame_times.values())
-        
-        # Trim all to equal length
+        # --- Normalize timestamps to seconds (infer base unit) ---
+        reference_ts = frame_times[camera_dirs[reference_idx]]
+        to_seconds_scale = _infer_time_unit_scale(reference_ts)
         for cam in camera_dirs:
-            frame_times[cam] = frame_times[cam][:min_frames]
+            frame_times[cam] = frame_times[cam] * to_seconds_scale
         
-        # --- Stack timestamps into a 2D array: cams × frames ---
-        timestamps = np.vstack([frame_times[cam] for cam in camera_dirs])
+        # --- Determine common time window to avoid skew from different start/stop times ---
+        min_common = max(float(np.min(frame_times[cam])) for cam in camera_dirs)
+        max_common = min(float(np.max(frame_times[cam])) for cam in camera_dirs)
+        reference_ts = frame_times[camera_dirs[reference_idx]]
+        reference_mask = (reference_ts >= min_common) & (reference_ts <= max_common)
+        reference_ts = reference_ts[reference_mask]
+        min_frames = int(reference_ts.size)
         
-        # Δt between each camera and the reference
-        time_diffs = timestamps - timestamps[reference_idx]
+        # --- Align by nearest timestamps for each camera ---
+        time_diffs = []
+        for cam in camera_dirs:
+            if cam == camera_dirs[reference_idx]:
+                diffs = np.zeros_like(reference_ts)
+            else:
+                diffs = _align_diffs_by_nearest(reference_ts, frame_times[cam])
+            time_diffs.append(diffs)
         
-        # Convert units if needed
-        # time_diffs is in microseconds, need to convert to desired unit
+        time_diffs = np.vstack(time_diffs)
+        
+        # Convert units if needed (timestamps are in seconds)
         unit_scale = {'us': 1e6, 'ms': 1e3, 's': 1}
         unit_names = {'us': 'μs', 'ms': 'ms', 's': 's'}
         scale = unit_scale[time_unit]
         unit_name = unit_names[time_unit]
         
-        # Convert from microseconds to target unit
         time_diffs_scaled = time_diffs * scale
         
         # --- Compute summary statistics ---

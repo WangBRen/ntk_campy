@@ -19,6 +19,7 @@ campy-acquire ./configs/campy_config.yaml
 import os, time, sys, logging, threading, queue
 from collections import deque
 import multiprocessing as mp
+from functools import partial
 from campy import writer, display, configurator
 from campy.trigger import trigger
 from campy.cameras import unicam
@@ -43,7 +44,7 @@ def CloseSystems(systems, params):
 	unicam.CloseSystems(systems, params)
 
 
-def AcquireOneCamera(n_cam):
+def AcquireOneCamera(n_cam, barrier, all_cameras_ready_event):
 	# Initialize param dictionary for this camera stream
 	cam_params = configurator.ConfigureCamParams(systems, params, n_cam)
 
@@ -53,19 +54,11 @@ def AcquireOneCamera(n_cam):
 	stopReadQueue = deque([],1)
 	stopWriteQueue = deque([],1)
 
-	# # commented by LJJ 20221005
-	# # Start image window display thread
-	# threading.Thread(
-	# 	target = display.DisplayFrames,
-	# 	daemon = True,
-	# 	args = (cam_params, dispQueue,),
-	# 	).start()
-
 	# Start grabbing frames ("producer" thread)
 	threading.Thread(
 		target = unicam.GrabFrames,
 		daemon = True,
-		args = (cam_params, writeQueue, dispQueue, stopReadQueue, stopWriteQueue,),
+		args = (cam_params, writeQueue, dispQueue, stopReadQueue, stopWriteQueue, barrier, all_cameras_ready_event),
 		).start()
 
 	# Start video file writer (main "consumer" process)
@@ -74,9 +67,35 @@ def AcquireOneCamera(n_cam):
 
 def Main():
 	with HandleKeyboardInterrupt():
-		# Acquire cameras in parallel with Windows- and Linux-compatible pool
-		p = mp.get_context("spawn").Pool(params["numCams"])
-		p.map_async(AcquireOneCamera,range(params["numCams"])).get()
+		# Create synchronization tools
+		barrier = mp.get_context("spawn").Barrier(params["numCams"])
+		all_cameras_ready_event = mp.get_context("spawn").Event()
+
+		# Create a partial function with the barrier and event arguments
+		pool_func = partial(AcquireOneCamera, barrier=barrier, all_cameras_ready_event=all_cameras_ready_event)
+
+		# Acquire cameras in parallel
+		pool = mp.get_context("spawn").Pool(params["numCams"])
+		pool.map_async(pool_func, range(params["numCams"]))
+
+		# Wait until the last camera process signals that all are ready
+		print("Main process is waiting for all cameras to be ready...")
+		all_cameras_ready_event.wait()
+
+		# Now, wait for the user to manually press 'S' to start the trigger
+		print("\nALL CAMERAS ARE READY AND WAITING.")
+		print("Press 'S' and then Enter to start the hardware trigger...")
+		while True:
+			if input().strip().upper() == 'S':
+				break
+		
+		print("Start command sent!")
+		# Now, send the start command to the trigger
+		trigger.SendStartCommand(systems)
+
+		# Wait for the pool to finish
+		pool.close()
+		pool.join()
 
 	CloseSystems(systems, params)
 

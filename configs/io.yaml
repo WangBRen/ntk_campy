@@ -1,0 +1,48 @@
+### COM ###
+# path to folder where COM weights and logs will be saved
+com_train_dir: ./COM/train_results/
+com_predict_dir: ./COM/predict_results/
+com_file: './COM/predict_results/com3d0.mat'
+
+
+
+# During prediction, will look for the last epoch weights saved to ./COM/train_results/. To load in a different weights file, add the path here
+#com_predict_weights: ./COM/train_results/weights.170-0.00036.hdf5
+
+### Dannce ###
+# path to folder where DANNCE weights and logs will be saved
+# dannce_train_dir: ./DANNCE/train_results/MAX own931groundtruth/
+# dannce_predict_dir: ./DANNCE/predict_results/own931groundtruth/
+dannce_train_dir: ./DANNCE/train_results/AVG/
+dannce_predict_dir: ./DANNCE/predict_results/
+
+#start_sample: 0
+#max_num_samples: 1000
+
+# During prediction, will look for the last epoch weights saved to ./DANNCE/train_results/. To load in a different weights file, add the path here
+# Note that this must be a FULL MODEL file, not just weights.
+# dannce_predict_model: /home/haonan/proj/dannce/demo/th_test/DANNCE/train_results/AVG/fullmodel_weights/fullmodel_end.hdf5
+dannce_predict_model: ./configs/fullmodel_weights/fullmodel_end.hdf5
+
+#Sdannce_finetune_weights: ./DANNCE/train_results/AVG
+#predict_mode: torch
+predict_mode: tf
+gpu_id: "1,2"
+
+verbose: 1
+
+#use_npy: True
+#write_npy: ./npy_volumes
+
+
+exp:
+  - label3d_file: ./mouse_sh_dannce.mat
+    com_file: ./COM/predict_results/com3d0.mat
+#exp:
+# - label3d_file: ./mouse_sh_dannce.mat
+
+#  - label3d_file: ./th_test_73_dannce.mat
+
+ #  python ../../dannce/utils/makeStructuredDataNoMocap.py ./DANNCE/predict_results/save_data_AVG0.mat /home/haonan/proj/dannce/configs/mouse22_skeleton.mat ./th_test1.mat
+
+  #  python ../../dannce/utils/makeStructuredDataNoMocap.py ./DANNCE/predict_results/save_data_AVG.mat /home/haonan/proj/dannce/configs/mouse22_skeleton.mat ./com+sum-07-Sep-2023_dannce.mat

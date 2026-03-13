@@ -36,6 +36,7 @@ class RecordingController(QObject):
         super().__init__()
         self.camera_manager = camera_manager
         self.arduino_controller = arduino_controller
+        self.recording_panel = None  # Add this line
         
         # Recording state
         self.is_recording = False
@@ -60,6 +61,19 @@ class RecordingController(QObject):
         
         # Recording settings
         self.recording_settings = {}
+
+        # Auto-stop tracking for fixed duration mode
+        self.auto_stop_enabled = False
+        self.stop_in_progress = False
+        self.closed_writers = set()
+
+        # Sync validation wait/retry state
+        self.sync_validation_timer = None
+        self.sync_validation_attempts = 0
+        self.sync_validation_max_attempts = 20
+        self.sync_validation_retry_ms = 500
+        self.sync_validation_video_folder = ""
+        self.sync_validation_expected_dirs = []
     
     def _compute_file_hash(self, filepath: str) -> str:
         """
@@ -174,7 +188,7 @@ class RecordingController(QObject):
         
         return (len(errors) == 0, errors)
     
-    def start_recording(self, recording_settings: dict):
+    def start_recording(self, recording_settings: dict, recording_panel):
         """
         Start multi-camera synchronized recording
         
@@ -188,6 +202,7 @@ class RecordingController(QObject):
         """
         try:
             self.recording_settings = recording_settings
+            self.recording_panel = recording_panel  # Add this line
             
             # Step 1: Validate cameras (Phase 8: Returns list of errors)
             is_valid, errors = self.validate_cameras()
@@ -206,35 +221,68 @@ class RecordingController(QObject):
                 logging.info(f"Stopping streaming on camera {idx} for recording")
                 self.camera_manager.stop_streaming(idx)
             
-            # Step 3: Configure trigger mode based on Arduino enable status
+            # Step 3: Connect Arduino and configure cameras in background thread
             arduino_enabled = self.recording_settings.get('arduino_enabled', False)
             recording_fps = self.recording_settings.get('trigger_frequency', 60)
-            
-            if arduino_enabled:
-                logging.info("Switching cameras to hardware trigger mode (Arduino enabled)")
-                for idx, cam_params in self.camera_manager.connected_cameras.items():
-                    camera = cam_params['camera_instance']
-                    self._configure_hardware_trigger(camera)
-            else:
-                logging.info(f"Using free-running mode at {recording_fps} FPS (Arduino disabled)")
-                for idx, cam_params in self.camera_manager.connected_cameras.items():
-                    camera = cam_params['camera_instance']
-                    # Set to free-running mode with frame rate control
-                    camera.TriggerMode.SetValue('Off')
-                    camera.AcquisitionFrameRateEnable.SetValue(True)
-                    camera.AcquisitionFrameRate.SetValue(recording_fps)
-                    logging.info(f"Camera {idx}: TriggerMode=Off, FPS={recording_fps}")
-            
-            # Step 4: Start warmup sequence
-            self._start_warmup()
-            
+
+            # Move all blocking operations to background thread
+            import threading
+            threading.Thread(
+                target=self._setup_arduino_and_cameras,
+                args=(arduino_enabled, recording_fps),
+                daemon=True
+            ).start()
+
             return True
-            
+
         except Exception as e:
             error_msg = f"Failed to start recording: {e}"
             logging.error(error_msg)
             self.error_occurred.emit(error_msg)
             return False
+
+    def _setup_arduino_and_cameras(self, arduino_enabled, recording_fps):
+        """Setup Arduino and configure cameras (runs in background thread)"""
+        try:
+            # Step 1: Connect Arduino if needed (in this thread to keep all Arduino ops together)
+            if arduino_enabled and self.arduino_controller:
+                if not self.arduino_controller.is_connected:
+                    port = self.recording_settings.get('serial_port', '')
+                    baud_rate = self.recording_settings.get('baud_rate', 9600)
+                    if port:
+                        logging.info(f"Connecting to Arduino on {port}")
+                        success = self.arduino_controller.connect(port, baud_rate)
+                        if not success:
+                            logging.warning(f"Failed to connect to Arduino, proceeding without hardware trigger")
+                            arduino_enabled = False
+
+            # Step 2: Configure cameras
+            self._configure_cameras_parallel(arduino_enabled, recording_fps)
+
+            # Step 3: Start warmup in main thread
+            from PyQt6.QtCore import QTimer
+            QTimer.singleShot(0, self._start_warmup)
+
+        except Exception as e:
+            error_msg = f"Failed to setup Arduino and cameras: {e}"
+            logging.error(error_msg)
+            self.error_occurred.emit(error_msg)
+
+    def _configure_cameras_parallel(self, arduino_enabled, recording_fps):
+        """Configure all cameras"""
+        if arduino_enabled:
+            logging.info("Switching cameras to hardware trigger mode (Arduino enabled)")
+            for idx, cam_params in self.camera_manager.connected_cameras.items():
+                camera = cam_params['camera_instance']
+                self._configure_hardware_trigger(camera)
+        else:
+            logging.info(f"Using free-running mode at {recording_fps} FPS (Arduino disabled)")
+            for idx, cam_params in self.camera_manager.connected_cameras.items():
+                camera = cam_params['camera_instance']
+                camera.TriggerMode.SetValue('Off')
+                camera.AcquisitionFrameRateEnable.SetValue(True)
+                camera.AcquisitionFrameRate.SetValue(recording_fps)
+                logging.info(f"Camera {idx}: TriggerMode=Off, FPS={recording_fps}")
     
     def _configure_hardware_trigger(self, camera):
         """Configure camera for hardware trigger on Line1, FrameStart"""
@@ -282,115 +330,143 @@ class RecordingController(QObject):
             self._warmup_complete()
     
     def _warmup_complete(self):
-        """Warmup complete, start actual recording"""
+        """Warmup complete, start actual recording using thread synchronization."""
+        import threading
+
         try:
-            logging.info("Warmup complete, starting recording")
-            
-            # Start trigger based on mode
-            arduino_enabled = self.recording_settings.get('arduino_enabled', False)
-            if arduino_enabled and self.arduino_controller:
-                # Hardware trigger mode
-                if self.arduino_controller.is_connected:
-                    trigger_freq = self.recording_settings.get('trigger_frequency', 60)
-                    trigger_pin = self.recording_settings.get('trigger_pin', 2)
-                    
-                    logging.info(f"Starting Arduino hardware trigger: {trigger_freq} Hz on pin {trigger_pin}")
-                    self.arduino_controller.start_trigger(trigger_freq, trigger_pin)
-                else:
-                    logging.warning("Arduino enabled but not connected")
-            else:
-                # Software trigger mode - triggers will be sent by camera controllers
-                logging.info("Using software trigger mode - cameras will trigger at recording FPS")
-            
-            # Calculate target frame count for fixed duration mode (BEFORE creating writers)
+            logging.info("Warmup complete. Initializing synchronized recording.")
+            num_cameras = len(self.camera_manager.connected_cameras)
+            if num_cameras == 0:
+                raise Exception("No cameras are connected.")
+
+            # 1. Create synchronization primitives
+            # Barrier waits for all camera threads to be ready to grab frames.
+            # Event is signaled by the last camera thread to pass the barrier.
+            self.sync_barrier = threading.Barrier(num_cameras)
+            self.all_cameras_ready_event = threading.Event()
+            logging.info(f"Created Barrier for {num_cameras} cameras and an Event.")
+
+            # 2. Start the trigger management thread
+            # This thread waits for the 'all_cameras_ready_event' before starting the hardware trigger.
+            trigger_freq = self.recording_settings.get('trigger_frequency', 60)
+            self.trigger_thread = threading.Thread(
+                target=self._trigger_management_thread, 
+                args=(trigger_freq,),
+                daemon=True
+            )
+            self.trigger_thread.start()
+            logging.info("Trigger management thread started.")
+
+            # 3. Calculate target frame count for fixed duration mode
             if self.recording_settings.get('duration_mode') == 'fixed':
                 duration_seconds = self.recording_settings.get('duration_seconds', 60)
                 fps = self.recording_settings.get('trigger_frequency', 60)
                 self.target_frame_count = int(duration_seconds * fps)
-                logging.info(f"Fixed duration: {duration_seconds}s at {fps} FPS = {self.target_frame_count} frames per camera")
+                self.auto_stop_enabled = True
+                logging.info(f"Fixed duration: {self.target_frame_count} frames per camera.")
             else:
                 self.target_frame_count = None
-                logging.info("Manual recording mode - recording until stopped")
-            
-            # Create video writers for all connected cameras
+                self.auto_stop_enabled = False
+                logging.info("Manual recording mode.")
+
+            self.closed_writers = set()
+            self.stop_in_progress = False
+
+            # 4. Create video writers and camera controllers
+            rec_params_by_idx = {}
             for idx, cam_params in self.camera_manager.connected_cameras.items():
                 # Build recording params
                 rec_params = self._build_recording_params(idx, cam_params)
-                
-                logging.info(f"Creating writer for camera {idx}: output={rec_params.get('videoFolder')}/{rec_params.get('cameraName')}")
-                
-                # Create video writer with target frame count
+                rec_params_by_idx[idx] = rec_params
+
+                # Create VideoWriter
                 writer = VideoWriter(idx, rec_params, target_frame_count=self.target_frame_count)
-                writer.frames_written.connect(
-                    lambda count, i=idx: self.recording_progress.emit(i, count)
-                )
+                writer.frames_written.connect(lambda count, i=idx: self.recording_progress.emit(i, count))
+                writer.writer_closed.connect(lambda i=idx: self._on_writer_closed(i))
                 writer.error_occurred.connect(self.error_occurred.emit)
-                
-                # Start writer
                 if writer.start_recording():
                     self.video_writers[idx] = writer
-                    # Flush any stale frames from queue before recording
                     writer.flush_queue()
-                    logging.info(f"Writer {idx} started successfully and queue flushed")
                 else:
                     raise Exception(f"Failed to start writer for camera {idx}")
-            
-            # Initialize display frame counters
-            self.last_display_frame = {}
-            self.display_frame_counter = {}
-            for idx in self.camera_manager.connected_cameras.keys():
-                self.display_frame_counter[idx] = 0
-                self.last_display_frame[idx] = 0
-            
-            # Create recording controllers (frame grabbers)
-            arduino_enabled = self.recording_settings.get('arduino_enabled', False)
+
+            # Initialize display counters
+            self.last_display_frame = {idx: 0 for idx in self.camera_manager.connected_cameras}
+            self.display_frame_counter = {idx: 0 for idx in self.camera_manager.connected_cameras}
+
+            # 5. Create and start CameraController threads
             for idx, cam_params in self.camera_manager.connected_cameras.items():
                 camera = cam_params['camera_instance']
-                
-                # Create controller for recording with direct VideoWriter connection
-                # CRITICAL: Pass VideoWriter directly to avoid signal/slot threading issues
-                # CRITICAL: software_trigger must be False for hardware trigger mode
-                # When software_trigger=True, CameraController will execute TriggerSoftware
+                rec_params = rec_params_by_idx.get(idx, cam_params)
                 writer = self.video_writers[idx]
-                controller = CameraController(idx, camera, cam_params, software_trigger=False, video_writer=writer)
-                controller.is_recording = True  # Set recording mode (keep Bayer raw for performance)
-                logging.info(f"Created controller for camera {idx}, hardware_trigger={'enabled' if arduino_enabled else 'disabled (free-running)'}, direct writer connection")
-                
-                # Connect frame signal for display only (frames are written directly to video_writer)
-                controller.frame_ready.connect(
-                    partial(self._on_recording_display_frame_only, idx)
+
+                # CRITICAL: Pass barrier and event to the controller
+                controller = CameraController(
+                    idx, camera, rec_params,
+                    software_trigger=False,  # Always hardware trigger for recording
+                    video_writer=writer,
+                    barrier=self.sync_barrier,
+                    all_cameras_ready_event=self.all_cameras_ready_event
                 )
+                controller.is_recording = True
+                controller.frame_ready.connect(partial(self._on_recording_display_frame_only, idx))
                 controller.error_occurred.connect(self.error_occurred.emit)
-                
-                # Start grabbing (will receive hardware triggers)
+
+                # Start grabbing process in camera hardware
                 from campy.cameras import basler
                 basler.StartGrabbing(camera)
-                
-                # Start the recording thread
+
+                # Start the thread
                 controller.running = True
                 controller.start()
-                
                 self.recording_controllers[idx] = controller
-            
+                logging.info(f"Camera controller {idx} started with sync primitives.")
+
             self.is_recording = True
             self.recording_start_time = time.time()
-            
-            # Initialize frame count tracking
-            self.camera_frame_counts = {}
-            for idx in self.video_writers.keys():
-                self.camera_frame_counts[idx] = 0
-            
-            # Start progress update timer
+            self.camera_frame_counts = {idx: 0 for idx in self.video_writers}
             self._start_progress_timer()
-            
             self.recording_started.emit()
-            logging.info(f"Recording started on {len(self.video_writers)} cameras")
-            
+            logging.info(f"All recording components started for {len(self.video_writers)} cameras.")
+
         except Exception as e:
             error_msg = f"Failed to start recording after warmup: {e}"
-            logging.error(error_msg)
+            logging.error(error_msg, exc_info=True)
             self.error_occurred.emit(error_msg)
             self._cleanup_recording()
+
+    def _trigger_management_thread(self, trigger_freq: int):
+        """
+        Waits for the signal that all cameras are ready, then starts the hardware trigger.
+        This ensures the trigger only starts after all cameras are actively waiting for frames.
+        """
+        logging.info("Trigger thread: waiting for all_cameras_ready_event...")
+        
+        # Wait for the event to be set by the first camera thread that passes the barrier
+        event_was_set = self.all_cameras_ready_event.wait(timeout=15) # 15-second timeout
+
+        if not event_was_set:
+            error_msg = "Timeout: Not all cameras became ready in time. Aborting trigger."
+            logging.error(error_msg)
+            self.error_occurred.emit(error_msg)
+            # Stop all recording controllers that might have started
+            QTimer.singleShot(0, self.stop_recording)
+            return
+
+        logging.info("Trigger thread: Event received. All cameras are ready.")
+        
+        # Now, start the hardware trigger
+        arduino_enabled = self.recording_settings.get('arduino_enabled', False)
+        if arduino_enabled and self.arduino_controller and self.arduino_controller.is_connected:
+            # Get the absolute latest value from the GUI just before triggering
+            trigger_freq = self.recording_panel.recording_fps_spin.value()
+            trigger_pin = self.recording_settings.get('trigger_pin', 2)
+            
+            logging.info(f"Starting Arduino hardware trigger: {trigger_freq} Hz on pin {trigger_pin}")
+            self.arduino_controller.start_trigger(trigger_freq, trigger_pin)
+        else:
+            logging.warning("Trigger thread: Arduino not enabled or not connected. No hardware trigger started.")
+
     
     def _on_recording_display_frame_only(self, camera_idx: int, cam_idx_from_signal: int, image, fps=None):
         """Handle frame for display only during recording (frames are written directly by CameraController)"""
@@ -414,6 +490,7 @@ class RecordingController(QObject):
         
         # Override with recording settings from UI
         rec_params['videoFolder'] = self.recording_settings.get('video_folder', './videos')
+        rec_params['frameRate'] = self.recording_settings.get('trigger_frequency', cam_params.get('frameRate', 60))#修改
         rec_params['videoFilename'] = self.recording_settings.get('video_filename', f'video_{camera_index}.mp4')
         rec_params['cameraName'] = f"Camera{camera_index + 1}"  # Use Camera1, Camera2, Camera3, Camera4 as subdirectory names
         rec_params['codec'] = self.recording_settings.get('codec', 'h264')
@@ -435,6 +512,8 @@ class RecordingController(QObject):
         rec_params['pixelFormatOutput'] = self.recording_settings.get('pixel_format_output', 'yuv420p')
         rec_params['pixelFormatInput'] = self.recording_settings.get('pixel_format_input', 'bayer_bggr8')
         rec_params['ffmpegLogLevel'] = self.recording_settings.get('ffmpeg_log_level', 'warning')
+        rec_params['displayDuringRecording'] = self.recording_settings.get('display_during_recording', False)
+        rec_params['recordingPreviewFps'] = self.recording_settings.get('recording_preview_fps', 2)
         
         return rec_params
     
@@ -449,6 +528,10 @@ class RecordingController(QObject):
         """Handle progress timer tick - updates UI with frame counts"""
         if not self.is_recording:
             return
+
+        # Refresh counts directly from writers (works even when preview is off)
+        for idx, writer in self.video_writers.items():
+            self.camera_frame_counts[idx] = writer.frame_count
         
         # Get current progress
         if len(self.camera_frame_counts) > 0:
@@ -458,6 +541,16 @@ class RecordingController(QObject):
             
             # Emit progress update with frame count
             self.recording_progress.emit(-1, current_frames)  # -1 indicates overall progress
+
+    def _on_writer_closed(self, camera_idx: int):
+        """Handle writer closed events for fixed duration auto-stop"""
+        if not self.auto_stop_enabled or not self.is_recording or self.stop_in_progress:
+            return
+
+        self.closed_writers.add(camera_idx)
+        if len(self.closed_writers) == len(self.video_writers):
+            logging.info("All writers reached target frame count; stopping recording")
+            self.stop_recording()
     
     def get_recording_time_info(self) -> dict:
         """Get current recording info for progress display (frame-based)"""
@@ -482,10 +575,14 @@ class RecordingController(QObject):
     
     def stop_recording(self):
         """Stop multi-camera recording"""
+        if not self.is_recording:
+            return
+        if self.stop_in_progress:
+            return
+
+        self.stop_in_progress = True
+
         try:
-            if not self.is_recording:
-                return
-            
             logging.info("Stopping recording")
             
             # Emit stopping signal for UI update
@@ -539,11 +636,15 @@ class RecordingController(QObject):
             error_msg = f"Error stopping recording: {e}"
             logging.error(error_msg)
             self.error_occurred.emit(error_msg)
+        finally:
+            self.stop_in_progress = False
     
     def _cleanup_recording(self):
         """Clean up recording resources"""
         self.recording_controllers.clear()
         self.video_writers.clear()
+        self.closed_writers = set()
+        self.auto_stop_enabled = False
         
         if self.warmup_timer:
             self.warmup_timer.stop()
@@ -564,6 +665,74 @@ class RecordingController(QObject):
             status['queue_sizes'][idx] = writer.get_queue_size()
         
         return status
+
+    def _get_expected_camera_dirs(self) -> list:
+        """Build expected Camera* directory names for the current recording"""
+        return [f"Camera{idx + 1}" for idx in sorted(self.camera_manager.connected_cameras.keys())]
+
+    def _start_sync_validation_check(self):
+        """Begin polling for frametimes.npy before running sync validation"""
+        if self.sync_validation_timer:
+            self.sync_validation_timer.stop()
+            self.sync_validation_timer = None
+        self._check_sync_validation_ready()
+
+    def _check_sync_validation_ready(self):
+        """Check for required frametimes.npy files and run validation when ready"""
+        if not self.sync_validation_video_folder:
+            return
+
+        missing = []
+        for cam_dir in self.sync_validation_expected_dirs:
+            npy_path = os.path.join(self.sync_validation_video_folder, cam_dir, "frametimes.npy")
+            if not os.path.exists(npy_path):
+                missing.append(npy_path)
+
+        if not missing:
+            if self.sync_validation_timer:
+                self.sync_validation_timer.stop()
+                self.sync_validation_timer = None
+            self._run_sync_validation_now()
+            return
+
+        self.sync_validation_attempts += 1
+        if self.sync_validation_attempts >= self.sync_validation_max_attempts:
+            logging.warning("Sync validation skipped: frametimes.npy not ready after retries")
+            if self.sync_validation_timer:
+                self.sync_validation_timer.stop()
+                self.sync_validation_timer = None
+            return
+
+        logging.info(
+            f"Sync validation waiting for frametimes.npy "
+            f"({self.sync_validation_attempts}/{self.sync_validation_max_attempts})"
+        )
+        self.sync_validation_timer = QTimer()
+        self.sync_validation_timer.setSingleShot(True)
+        self.sync_validation_timer.timeout.connect(self._check_sync_validation_ready)
+        self.sync_validation_timer.start(self.sync_validation_retry_ms)
+
+    def _run_sync_validation_now(self):
+        """Run synchronization validation (called after frametimes.npy is ready)"""
+        try:
+            # Import the validation function
+            # Add utils directory to path if not already there
+            utils_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__)))), 'utils')
+            if utils_dir not in sys.path:
+                sys.path.insert(0, utils_dir)
+
+            from cal_frametime_dif import calculate_sync_statistics
+
+            # Run validation with milliseconds unit
+            logging.info(f"Running synchronization validation on {self.sync_validation_video_folder}")
+            result = calculate_sync_statistics(self.sync_validation_video_folder, reference=None, time_unit='ms')
+
+            # Emit results
+            self.sync_validation_completed.emit(result)
+
+        except Exception as e:
+            error_msg = f"Error during sync validation: {e}"
+            logging.error(error_msg)
     
     def _run_sync_validation(self):
         """Run synchronization validation after recording completes"""
@@ -578,21 +747,11 @@ class RecordingController(QObject):
             if len(self.camera_manager.connected_cameras) < 2:
                 logging.info("Sync validation skipped: less than 2 cameras")
                 return
-            
-            # Import the validation function
-            # Add utils directory to path if not already there
-            utils_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__)))), 'utils')
-            if utils_dir not in sys.path:
-                sys.path.insert(0, utils_dir)
-            
-            from cal_frametime_dif import calculate_sync_statistics
-            
-            # Run validation with milliseconds unit
-            logging.info(f"Running synchronization validation on {video_folder}")
-            result = calculate_sync_statistics(video_folder, reference=None, time_unit='ms')
-            
-            # Emit results
-            self.sync_validation_completed.emit(result)
+
+            self.sync_validation_video_folder = video_folder
+            self.sync_validation_expected_dirs = self._get_expected_camera_dirs()
+            self.sync_validation_attempts = 0
+            self._start_sync_validation_check()
             
         except Exception as e:
             error_msg = f"Error during sync validation: {e}"
